@@ -2,11 +2,50 @@
 #include <iostream>
 #include <cassert>
 #include "verilated_vcd_c.h"
+#include <array>
+#include <cstdint>
+#include <queue>
 
-int read_y(const Vdot4& dut){ // avoids issues w negative numbers instead of using dut.y
-    int val = dut.y;
-    if(val >= 1 << 17){
-        val -= 1 << 18;
+using Vector = std::array<int, 4>;
+
+constexpr int W = 8;
+constexpr int OUT_W = 2*W + 2;
+constexpr int PIPE_CFG = 0;
+constexpr int delay = (PIPE_CFG == 0) ? 2 : 3; //config A (adder tree) otherwise B ((((0+p1)+p2)+p3)+p4)
+
+struct Expected{
+    bool valid;
+    int64_t y;
+};
+
+void reset_queue(std::queue<Expected>& pipeline){
+    while(!pipeline.empty()){
+        pipeline.pop();
+    }
+    for(int i = 0; i<delay-1; ++i){
+        pipeline.push({false, 0});
+    }
+}
+
+int64_t golden_model(const Vector& a, const Vector& b){
+    int64_t sum = 0;
+    for(int i = 0; i < 4; ++i){
+        sum += static_cast<int64_t>(a[i])*b[i];
+    }
+    return sum;
+}
+
+void set_inputs(Vdot4& dut, const Vector& a, const Vector& b){
+    for(int i = 0; i<4; ++i){
+        dut.a[i] = a[i];
+        dut.b[i] = b[i];
+    }
+}
+
+int64_t read_y(const Vdot4& dut){ // avoid overflow
+    int64_t val = static_cast<int64_t>(dut.y);
+    if(val >= (1LL << (OUT_W - 1))){
+        val -= (1LL << OUT_W);
     }
     return val;
 }
@@ -23,211 +62,80 @@ void tick(Vdot4& dut, VerilatedVcdC& trace){
     Verilated::timeInc(5);
 }
 
+void step(Vdot4& dut, VerilatedVcdC& trace, std::queue<Expected>& pipeline, const Vector& a, const Vector& b, bool valid, bool rst){
+    set_inputs(dut, a, b);
+    dut.in_valid = valid;
+    dut.rst = rst;
+
+    if(rst){
+        reset_queue(pipeline);
+        tick(dut, trace);
+        assert(dut.out_valid == 0);
+        return;
+    }
+
+    int64_t result = valid ? (golden_model(a,b)) : 0;
+    pipeline.push({valid, result});
+
+    tick(dut, trace);
+    Expected expected = pipeline.front();
+    pipeline.pop();
+    assert(dut.out_valid == expected.valid);
+    if(expected.valid){
+        assert(read_y(dut) == expected.y);
+    }
+
+}
+
 int main() {
     Verilated::traceEverOn(true);
-
     Vdot4 dut;
     VerilatedVcdC trace;
-
     dut.trace(&trace, 99);
     trace.open("dot4.vcd");
+    std::queue<Expected> pipeline;
 
-    // Initial reset
-    dut.rst = 1;
-    dut.in_valid = 0;
+    //consecutive cases
 
-    tick(dut, trace);
-    assert(dut.out_valid == 0);
-    dut.rst = 0;
-    dut.in_valid = 1;
-    for (int i = 0; i < 4; i++) { // case 1: expected 70
-        dut.a[i] = i + 1;
-        dut.b[i] = i + 5;
+    step(dut, trace, pipeline, {}, {}, false, true);
+    step(dut, trace, pipeline, {1,2,3,4}, {5,6,7,8}, true, false);
+    step(dut, trace, pipeline, {0,0,0,0}, {0,0,0,0}, true, false);
+    step(dut, trace, pipeline, {-3,0,0,0}, {2,0,0,0}, true, false);
+    step(dut, trace, pipeline, {3,-2,5,4}, {2,7,-3,6}, true, false);
+    step(dut, trace, pipeline, {127,127,127,127}, {127,127,127,127}, true, false);
+    step(dut, trace, pipeline, {-128,-128,-128,-128}, {-128,-128,-128,-128}, true, false);
+    step(dut, trace, pipeline, {-128,-128,-128,-128}, {127,127,127,127}, true, false);
+    for(int i = 0; i < delay; ++i){
+        step(dut, trace, pipeline, {}, {}, false, false);
     }
 
-    tick(dut, trace);
-    assert(dut.out_valid == 0);
-    for (int i = 0; i < 4; i++) { // case 2: expected 0
-        dut.a[i] = 0;
-        dut.b[i] = 0;
+    //bubble
+
+    step(dut, trace, pipeline, {-128,-128,-128,-128}, {127,127,127,127}, true, false);
+    step(dut, trace, pipeline, {-128,-128,-128,-128}, {127,127,127,127}, false, false);
+    step(dut, trace, pipeline, {-128,-128,-128,-128}, {-128,-128,-128,-128}, true, false);
+    step(dut, trace, pipeline, {0,0,0,0}, {0,0,0,0}, true, false);
+    step(dut, trace, pipeline, {1,3,6,3}, {-2,0,-534,1}, false, false);
+    step(dut, trace, pipeline, {0,0,0,0}, {0,0,0,0}, false, false);
+    step(dut, trace, pipeline, {1,2,3,4}, {5,6,7,8}, true, false);
+    step(dut, trace, pipeline, {1,2,3,4}, {5,6,7,8}, false, false);
+    step(dut, trace, pipeline, {1,2,3,4}, {5,6,7,8}, false, false);
+    for(int i = 0; i < delay; ++i){
+        step(dut, trace, pipeline, {}, {}, false, false);
     }
 
-    tick(dut, trace);
-    assert(dut.out_valid == 1);
-    assert(read_y(dut) == 70);
-    dut.a[0] = -3; // case 3: expected -6
-    dut.b[0] = 2;
-    for (int i = 1; i < 4; i++) {
-        dut.a[i] = 0;
-        dut.b[i] = 0;
-    }
+    //mid reset
 
-    tick(dut, trace);
-    assert(dut.out_valid == 1);
-    assert(read_y(dut) == 0);
-    dut.a[0] = 3; // case 4: expected 1
-    dut.a[1] = -2;
-    dut.a[2] = 5;
-    dut.a[3] = 4;
-    dut.b[0] = 2;
-    dut.b[1] = 7;
-    dut.b[2] = -3;
-    dut.b[3] = 6;
-
-    tick(dut, trace);
-    assert(dut.out_valid == 1);
-    assert(read_y(dut) == -6);
-    for (int i = 0; i < 4; i++) { // case 5: expected 64516
-        dut.a[i] = 127;
-        dut.b[i] = 127;
-    }
-
-    tick(dut, trace);
-    assert(dut.out_valid == 1);
-    assert(read_y(dut) == 1);
-    for (int i = 0; i < 4; i++) { // case 6: expected 65536
-        dut.a[i] = -128;
-        dut.b[i] = -128;
-    }
-
-    tick(dut, trace);
-    assert(dut.out_valid == 1);
-    assert(read_y(dut) == 64516);
-    for (int i = 0; i < 4; i++) { // case 7: expected -65024
-        dut.a[i] = -128;
-        dut.b[i] = 127;
-    }
-
-    tick(dut, trace);
-    assert(dut.out_valid == 1);
-    assert(read_y(dut) == 65536);
-    dut.in_valid = 0; //drain
-
-    tick(dut, trace);
-    assert(dut.out_valid == 1);
-    assert(read_y(dut) == -65024);
-
-    tick(dut, trace);
-    assert(dut.out_valid == 0);
-
-
-
-
-    // bubble 
-
-
-    dut.rst = 1;
-    dut.in_valid = 0;
-    tick(dut, trace);
-    dut.rst = 0;
-    dut.in_valid = 1;
-    for (int i = 0; i < 4; i++) { // case 7: expected -65024
-        dut.a[i] = -128;
-        dut.b[i] = 127;
-    }
-    assert(dut.out_valid == 0);
-
-    tick(dut, trace);
-    dut.in_valid = 0;
-    assert(dut.out_valid == 0);
-    
-    tick(dut, trace);
-    assert(dut.out_valid == 1);
-    assert(read_y(dut) == -65024);
-    dut.in_valid = 1;
-    for (int i = 0; i < 4; i++) { // case 6: expected 65536
-        dut.a[i] = -128;
-        dut.b[i] = -128;
+    step(dut, trace, pipeline, {-128,-128,-128,-128}, {127,127,127,127}, true, false);
+    step(dut, trace, pipeline, {-128,-128,-128,-128}, {-128,-128,-128,-128}, true, true);
+    step(dut, trace, pipeline, {-3,0,0,0}, {2,0,0,0}, true, false);
+    step(dut, trace, pipeline, {1,2,3,4}, {5,6,7,8}, true, false);
+    step(dut, trace, pipeline, {1,2,3,4}, {5,6,7,8}, false, false);
+    step(dut, trace, pipeline, {1,2,3,4}, {5,6,7,8}, false, false);
+    for(int i = 0; i < delay; ++i){
+        step(dut, trace, pipeline, {}, {}, false, false);
     }
     
-    tick(dut, trace);
-    dut.a[0] = -3; // case 3: expected -6
-    dut.b[0] = 2;
-    for (int i = 1; i < 4; i++) {
-        dut.a[i] = 0;
-        dut.b[i] = 0;
-    }
-    assert(dut.out_valid == 0);
-
-    tick(dut, trace);
-    dut.in_valid = 0;
-    assert(dut.out_valid == 1);
-    assert(read_y(dut) == 65536);
-
-    tick(dut, trace);
-    assert(dut.out_valid == 1);
-    assert(read_y(dut) == -6);
-
-    tick(dut, trace);
-    assert(dut.out_valid == 0);
-    dut.in_valid = 1;
-    for (int i = 0; i < 4; i++) { // case 1: expected 70
-        dut.a[i] = i + 1;
-        dut.b[i] = i + 5;
-    }
-
-    tick(dut, trace);
-    dut.in_valid = 0;
-    assert(dut.out_valid == 0);
-
-    tick(dut, trace);
-    assert(dut.out_valid == 1);
-    assert(read_y(dut) == 70);
-
-    tick(dut, trace);
-    assert(dut.out_valid == 0);
-    
-
-
-    // mid pipeline interrupt
-
-
-    tick(dut, trace);
-    dut.in_valid = 1;
-    for (int i = 0; i < 4; i++) { // case 7: expected -65024
-        dut.a[i] = -128;
-        dut.b[i] = 127;
-    }
-    assert(dut.out_valid == 0);
-
-    tick(dut, trace);
-    for (int i = 0; i < 4; i++) { // case 6: expected 65536
-        dut.a[i] = -128;
-        dut.b[i] = -128;
-    }
-    assert(dut.out_valid == 0);
-    dut.rst = 1;
-
-    tick(dut, trace);
-    dut.rst = 0;
-    dut.in_valid = 1;
-    dut.a[0] = -3; // case 3: expected -6
-    dut.b[0] = 2;
-    for (int i = 1; i < 4; i++) {
-        dut.a[i] = 0;
-        dut.b[i] = 0;
-    }
-    assert(dut.out_valid == 0);
-
-    tick(dut, trace);
-    for (int i = 0; i < 4; i++) { // case 1: expected 70
-        dut.a[i] = i + 1;
-        dut.b[i] = i + 5;
-    }
-    assert(dut.out_valid == 0);
-
-    tick(dut, trace);
-    dut.in_valid = 0;
-    assert(dut.out_valid == 1);
-    assert(read_y(dut) == -6);
-
-    tick(dut, trace);
-    assert(dut.out_valid == 1);
-    assert(read_y(dut) == 70);
-
-    tick(dut, trace);
-    assert(dut.out_valid == 0);
-
 
     dut.final();
     trace.close();
