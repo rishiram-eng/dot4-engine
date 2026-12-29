@@ -10,10 +10,10 @@
 
 using Vector = std::array<int, 4>;
 
-constexpr int W = 8;
+constexpr int W = TB_W;
 constexpr int OUT_W = 2*W + 2;
-constexpr int PIPE_CFG = 0;
-constexpr int delay = (PIPE_CFG == 0) ? 2 : 3; //config A (adder tree) otherwise B ((((0+p1)+p2)+p3)+p4)
+constexpr int PIPE_CFG = TB_CFG;
+constexpr int delay = (PIPE_CFG == 0) ? 2 : 3; //config A (unpipelined mult+adder tree) otherwise B (registered multiplier outputs)
 constexpr int MIN_VAL = -(1 << (W-1));
 constexpr int MAX_VAL = (1 << (W-1)) - 1;
 constexpr unsigned SEED = 42;
@@ -162,24 +162,26 @@ int main() {
     }
 
     //consecutive cases
+    Vector maximum = {MAX_VAL, MAX_VAL, MAX_VAL, MAX_VAL};
+    Vector minimum = {MIN_VAL, MIN_VAL, MIN_VAL, MIN_VAL};
 
     step(dut, trace, pipeline, cycle, {}, {}, false, true);
     step(dut, trace, pipeline, cycle, {1,2,3,4}, {5,6,7,8}, true, false);
     step(dut, trace, pipeline, cycle, {0,0,0,0}, {0,0,0,0}, true, false);
     step(dut, trace, pipeline, cycle, {-3,0,0,0}, {2,0,0,0}, true, false);
     step(dut, trace, pipeline, cycle, {3,-2,5,4}, {2,7,-3,6}, true, false);
-    step(dut, trace, pipeline, cycle, {127,127,127,127}, {127,127,127,127}, true, false);
-    step(dut, trace, pipeline, cycle, {-128,-128,-128,-128}, {-128,-128,-128,-128}, true, false);
-    step(dut, trace, pipeline, cycle, {-128,-128,-128,-128}, {127,127,127,127}, true, false);
+    step(dut, trace, pipeline, cycle, maximum, maximum, true, false);
+    step(dut, trace, pipeline, cycle, minimum, minimum, true, false);
+    step(dut, trace, pipeline, cycle, minimum, maximum, true, false);
     for(int i = 0; i < delay; ++i){
         step(dut, trace, pipeline, cycle, {}, {}, false, false);
     }
 
     //bubble
 
-    step(dut, trace, pipeline, cycle, {-128,-128,-128,-128}, {127,127,127,127}, true, false);
-    step(dut, trace, pipeline, cycle, {-128,-128,-128,-128}, {127,127,127,127}, false, false);
-    step(dut, trace, pipeline, cycle, {-128,-128,-128,-128}, {-128,-128,-128,-128}, true, false);
+    step(dut, trace, pipeline, cycle, minimum, maximum, true, false);
+    step(dut, trace, pipeline, cycle, minimum, maximum, false, false);
+    step(dut, trace, pipeline, cycle, minimum, minimum, true, false);
     step(dut, trace, pipeline, cycle, {0,0,0,0}, {0,0,0,0}, true, false);
     step(dut, trace, pipeline, cycle, {1,3,6,3}, {-2,0,-34,1}, false, false);
     step(dut, trace, pipeline, cycle, {0,0,0,0}, {0,0,0,0}, false, false);
@@ -192,8 +194,8 @@ int main() {
 
     //mid reset
 
-    step(dut, trace, pipeline, cycle, {-128,-128,-128,-128}, {127,127,127,127}, true, false);
-    step(dut, trace, pipeline, cycle, {-128,-128,-128,-128}, {-128,-128,-128,-128}, true, true);
+    step(dut, trace, pipeline, cycle, minimum, maximum, true, false);
+    step(dut, trace, pipeline, cycle, minimum, minimum, true, true);
     step(dut, trace, pipeline, cycle, {-3,0,0,0}, {2,0,0,0}, true, false);
     step(dut, trace, pipeline, cycle, {1,2,3,4}, {5,6,7,8}, true, false);
     step(dut, trace, pipeline, cycle, {1,2,3,4}, {5,6,7,8}, false, false);
